@@ -1,0 +1,141 @@
+#!/bin/zsh
+# tvcast — cast local videos to the TV (Chromecast built-in) with English subtitles.
+#
+#   tvcast                      pick a video from ~/Downloads and cast it
+#   tvcast <file> [start]       cast a file, optionally starting at 00:12:30
+#   tvcast resume <file>        cast a file starting where the TV currently is
+#   tvcast pause | play | stop | status
+#   tvcast vol <0-100>          set volume
+#   tvcast seek <hh:mm:ss>      jump to a time
+#   tvcast ff [sec] | rw [sec]  skip forward / back (default 30s)
+#   tvcast nosubs <file>        cast without subtitles
+#   tvcast subs on|off          show / hide subtitles
+#   tvcast mute true|false      mute / unmute
+#
+# Settings (env vars): TV_IP (default: the TV last found, or the first TV on the network), TV_DIR (default ~/Downloads)
+#   tvcast scan                 find TVs on the Wi-Fi
+
+TV="${TV_IP:-$(defaults read local.tvcast tvIP 2>/dev/null)}"
+DIR="${TV_DIR:-$HOME/Downloads}"
+CATT="$HOME/.local/bin/catt"
+STATE="$HOME/.cache/tvcast"
+mkdir -p "$STATE"
+
+die() { print -u2 "tvcast: $*"; exit 1 }
+[[ -x $CATT ]] || die "catt not found. Install it with: pipx install catt"
+
+# No TV configured yet: find the first one on the network
+if [[ -z $TV && $1 != (help|-h|--help|scan) ]]; then
+  TV=$($CATT scan 2>/dev/null | awk -F' - ' '/^[0-9]+\./ {print $1; exit}')
+  [[ -z $TV ]] && die "no TV found on the network. Turn the TV on, or set TV_IP=<address>"
+  defaults write local.tvcast tvIP "$TV"
+fi
+
+current_time() { $CATT -d $TV status 2>/dev/null | awk '/^Time:/{print $2}' }
+
+stop_server() {
+  if [[ -f $STATE/pid ]]; then
+    kill $(<$STATE/pid) 2>/dev/null
+    rm -f $STATE/pid
+  fi
+  pkill -f "catt -d $TV cast" 2>/dev/null
+}
+
+# Pull an embedded text subtitle out of the file (English preferred).
+# Prints the path to an .srt, or nothing if there is none.
+find_subs() {
+  local f=$1 base=${1:r}
+  for ext in en.srt eng.srt srt; do
+    [[ -f $base.$ext ]] && { print -r -- "$base.$ext"; return }
+  done
+  command -v ffprobe >/dev/null || return
+  local streams idx
+  streams=$(ffprobe -v error -select_streams s \
+    -show_entries stream=index,codec_name:stream_tags=language -of csv=p=0 "$f")
+  # text codecs only: Chromecast can't show picture-based subtitles (PGS/VobSub)
+  idx=$(print -r -- "$streams" | awk -F, '$2~/subrip|ass|ssa|mov_text|webvtt|text/ && $3~/^en/ {print $1; exit}')
+  [[ -z $idx ]] && idx=$(print -r -- "$streams" | awk -F, '$2~/subrip|ass|ssa|mov_text|webvtt|text/ {print $1; exit}')
+  [[ -z $idx ]] && return
+  local out="$STATE/$(print -r -- ${f:t:r} | md5).srt"
+  [[ -s $out ]] || ffmpeg -v error -y -i "$f" -map 0:$idx -c:s srt "$out" || return
+  print -r -- "$out"
+}
+
+cast() {
+  local f=$1 start=$2 subs=$3
+  [[ -f $f ]] || die "no such file: $f"
+  f=${f:A}
+  stop_server
+
+  local args=(-d $TV cast)
+  [[ -n $start && $start != 00:00:00 ]] && args+=(-t $start)
+  if [[ $subs != no ]]; then
+    local s=$(find_subs "$f")
+    if [[ -n $s ]]; then args+=(-s "$s"); print "Subtitles: on"; else print "Subtitles: none found"; fi
+  fi
+
+  print -r -- "$f" > $STATE/last
+  print "Casting ${f:t} ${start:+from $start }to $TV ..."
+  nohup $CATT "${args[@]}" "$f" > "$STATE/catt.log" 2>&1 < /dev/null &
+  local pid=$!
+  print $pid > $STATE/pid
+  disown
+  # keep the Mac awake for as long as it is serving the file
+  nohup caffeinate -ims -w $pid > /dev/null 2>&1 &
+  disown
+
+  for i in {1..15}; do
+    sleep 2
+    if $CATT -d $TV status 2>/dev/null | grep -q PLAYING; then
+      print "Playing. Keep the Mac on and on the same Wi-Fi. Stop with: tvcast stop"
+      return 0
+    fi
+    kill -0 $pid 2>/dev/null || break
+  done
+  print -u2 "TV didn't start playing. Log:"; cat "$STATE/catt.log" >&2
+  return 1
+}
+
+pick() {
+  local files=("${(@f)$(ls -t "$DIR" 2>/dev/null | grep -iE '\.(mkv|mp4|m4v|mov|webm|avi)$' | head -20)}")
+  [[ -z ${files[1]} ]] && die "no videos in $DIR"
+  local i=1
+  for x in $files; do
+    printf "%2d) %s  (%s)\n" $i "$x" "$(du -h "$DIR/$x" | cut -f1)"
+    (( i++ ))
+  done
+  local n
+  read "n?Pick a number: "
+  [[ $n == <-> && $n -ge 1 && $n -le ${#files} ]] || die "invalid choice"
+  local t
+  read "t?Start at (hh:mm:ss, Enter for beginning): "
+  cast "$DIR/${files[$n]}" "$t"
+}
+
+skip() {
+  local now=$(current_time) d=$1
+  [[ -z $now ]] && die "nothing playing"
+  local s=$(( $(echo $now | awk -F: '{print $1*3600+$2*60+$3}') + d ))
+  (( s < 0 )) && s=0
+  $CATT -d $TV seek $(printf "%02d:%02d:%02d" $((s/3600)) $((s%3600/60)) $((s%60)))
+}
+
+case $1 in
+  "")            pick ;;
+  pause|play|status) $CATT -d $TV $1 ;;
+  stop)          $CATT -d $TV stop; stop_server; print "Stopped." ;;
+  vol|volume)    $CATT -d $TV volume ${2:?give 0-100} ;;
+  seek)          $CATT -d $TV seek ${2:?give hh:mm:ss} ;;
+  ff)            skip ${2:-30} ;;
+  rw)            skip -${2:-30} ;;
+  resume)        cast "${2:?give a file}" "$(current_time)" ;;
+  nosubs)        cast "${2:?give a file}" "$3" no ;;
+  subs)          if [[ $2 == off ]]; then $CATT -d $TV subs -n; else $CATT -d $TV subs ${3:-1}; fi ;;
+  mute)          $CATT -d $TV volumemute ${2:-true} ;;
+  info)          $CATT -d $TV info ;;
+  scan)          $CATT scan ;;
+  stopserver)    stop_server ;;
+  last)          [[ -f $STATE/last ]] && cat $STATE/last ;;
+  -h|--help|help) sed -n '2,17p' $0 | sed 's/^# \{0,1\}//' ;;
+  *)             cast "$1" "$2" ;;
+esac
